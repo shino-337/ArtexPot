@@ -1,0 +1,8 @@
+[core]
+	repositoryformatversion = 1
+	filemode = true
+	bare = false
+	logallrefupdates = true
+[filter "labfmt"]
+	clean = cat
+	smudge = "touch pwned_filter"
